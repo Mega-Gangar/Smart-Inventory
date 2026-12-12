@@ -1,18 +1,12 @@
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math' as math;
 
+import 'package:material_ui/material_ui.dart' show DateTimeRange;
 import 'package:intl/intl.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:smart_inventory/services/filters.dart';
 
-enum ChartGranularity {
-  hourly4,
-  daily,
-  weekly,
-  monthly,
-  quarterly,
-  yearly,
-}
+enum ChartGranularity { hourly4, daily, weekly, monthly, quarterly, yearly }
 
 enum ChartKind { line, bar }
 
@@ -53,22 +47,14 @@ class ChartSeriesResult {
     required this.endInclusive,
   });
 
-  String get granularityLabel {
-    switch (granularity) {
-      case ChartGranularity.hourly4:
-        return '4-Hour';
-      case ChartGranularity.daily:
-        return 'Daily';
-      case ChartGranularity.weekly:
-        return 'Weekly';
-      case ChartGranularity.monthly:
-        return 'Monthly';
-      case ChartGranularity.quarterly:
-        return 'Quarterly';
-      case ChartGranularity.yearly:
-        return 'Yearly';
-    }
-  }
+  String get granularityLabel => switch (granularity) {
+    ChartGranularity.hourly4 => '4-Hour',
+    ChartGranularity.daily => 'Daily',
+    ChartGranularity.weekly => 'Weekly',
+    ChartGranularity.monthly => 'Monthly',
+    ChartGranularity.quarterly => 'Quarterly',
+    ChartGranularity.yearly => 'Yearly',
+  };
 }
 
 class _MutableBucket {
@@ -107,31 +93,46 @@ class ChartAggregator {
   static DateTime? parseDate(dynamic rawDate) {
     if (rawDate == null) return null;
     if (rawDate is DateTime) return rawDate;
-    return DateTime.tryParse(rawDate.toString());
+    final String text = rawDate.toString().trim();
+    if (text.isEmpty) return null;
+    return DateTime.tryParse(text);
   }
 
   static double parseDouble(dynamic value) {
-    if (value is num) return value.toDouble();
-    return double.tryParse(value?.toString() ?? '') ?? 0.0;
+    final double? parsed = switch (value) {
+      num n => n.toDouble(),
+      null => null,
+      _ => double.tryParse(value.toString().trim()),
+    };
+    if (parsed == null || !parsed.isFinite) return 0.0;
+    return parsed;
   }
 
   static double parseSaleCost(dynamic rawItems) {
     if (rawItems == null) return 0.0;
     try {
-      final dynamic decoded = rawItems is String
-          ? jsonDecode(rawItems)
-          : rawItems;
+      final dynamic decoded;
+      if (rawItems is String) {
+        final String trimmed = rawItems.trim();
+        if (trimmed.isEmpty) return 0.0;
+        decoded = jsonDecode(trimmed);
+      } else {
+        decoded = rawItems;
+      }
       if (decoded is! List) return 0.0;
 
       double totalCost = 0.0;
       for (final item in decoded) {
         if (item is Map) {
           final double cost = parseDouble(item['cost']);
-          final double qty = parseDouble(item['qty']);
-          totalCost += cost * qty;
+          final double qty = parseDouble(item['qty'] ?? item['quantity']);
+          final double lineCost = cost * qty;
+          if (lineCost.isFinite) {
+            totalCost += lineCost;
+          }
         }
       }
-      return totalCost;
+      return totalCost.isFinite ? totalCost : 0.0;
     } catch (_) {
       return 0.0;
     }
@@ -192,7 +193,7 @@ class ChartAggregator {
   static Set<int> visibleLabelIndices(int count, {required int maxLabels}) {
     if (count <= 0 || maxLabels <= 0) return const {};
     if (count <= maxLabels) {
-      return Set<int>.from(List<int>.generate(count, (i) => i));
+      return {for (int i = 0; i < count; i++) i};
     }
     if (maxLabels == 1) return const {0};
 
@@ -212,6 +213,48 @@ class ChartAggregator {
     return indices;
   }
 
+  /// Runs [aggregate] on a background isolate when [sales] exceeds [isolateThreshold]
+  /// to prevent main-thread frame drops on large histories.
+  /// Entries in [sales] must contain only isolate-sendable primitive/Map/List values.
+  static Future<ChartSeriesResult> aggregateAsync({
+    required List<Map<String, dynamic>> sales,
+    required GraphFilter filter,
+    required ChartKind kind,
+    DateTimeRange? customRange,
+    bool includeCost = false,
+    DateTime? now,
+    int isolateThreshold = 500,
+  }) {
+    if (sales.length < isolateThreshold) {
+      return Future<ChartSeriesResult>.value(
+        aggregate(
+          sales: sales,
+          filter: filter,
+          kind: kind,
+          customRange: customRange,
+          includeCost: includeCost,
+          now: now,
+        ),
+      );
+    }
+
+    final DateTime? customStart = customRange?.start;
+    final DateTime? customEnd = customRange?.end;
+
+    return Isolate.run(
+      () => aggregate(
+        sales: sales,
+        filter: filter,
+        kind: kind,
+        customRange: (customStart != null && customEnd != null)
+            ? DateTimeRange(start: customStart, end: customEnd)
+            : null,
+        includeCost: includeCost,
+        now: now,
+      ),
+    );
+  }
+
   static ChartSeriesResult aggregate({
     required List<Map<String, dynamic>> sales,
     required GraphFilter filter,
@@ -220,7 +263,8 @@ class ChartAggregator {
     bool includeCost = false,
     DateTime? now,
   }) {
-    final DateTime reference = now ?? DateTime.now();
+    final DateTime rawRef = now ?? DateTime.now();
+    final DateTime reference = rawRef.isUtc ? rawRef.toLocal() : rawRef;
     final DateTime today = DateTime(
       reference.year,
       reference.month,
@@ -234,23 +278,19 @@ class ChartAggregator {
       case GraphFilter.today:
         startDate = today;
         endExclusive = DateTime(today.year, today.month, today.day + 1);
-        break;
       case GraphFilter.last7Days:
         startDate = DateTime(today.year, today.month, today.day - 6);
         endExclusive = DateTime(today.year, today.month, today.day + 1);
-        break;
       case GraphFilter.custom:
         if (customRange != null) {
-          final s = DateTime(
-            customRange.start.year,
-            customRange.start.month,
-            customRange.start.day,
-          );
-          final e = DateTime(
-            customRange.end.year,
-            customRange.end.month,
-            customRange.end.day,
-          );
+          final rawStart = customRange.start.isUtc
+              ? customRange.start.toLocal()
+              : customRange.start;
+          final rawEnd = customRange.end.isUtc
+              ? customRange.end.toLocal()
+              : customRange.end;
+          final s = DateTime(rawStart.year, rawStart.month, rawStart.day);
+          final e = DateTime(rawEnd.year, rawEnd.month, rawEnd.day);
           if (e.isBefore(s)) {
             startDate = e;
             endExclusive = DateTime(s.year, s.month, s.day + 1);
@@ -262,9 +302,13 @@ class ChartAggregator {
           startDate = DateTime(today.year, today.month, today.day - 6);
           endExclusive = DateTime(today.year, today.month, today.day + 1);
         }
-        break;
     }
 
+    final DateTime startUtc = DateTime.utc(
+      startDate.year,
+      startDate.month,
+      startDate.day,
+    );
     final int totalDays = math.max(
       1,
       calendarDaysBetween(startDate, endExclusive),
@@ -280,8 +324,7 @@ class ChartAggregator {
     );
 
     final bool spansMultipleYears =
-        startDate.year != endInclusive.year ||
-        startDate.year != reference.year;
+        startDate.year != endInclusive.year || startDate.year != reference.year;
     final List<_MutableBucket> mutableBuckets = _buildBuckets(
       granularity: granularity,
       startDate: startDate,
@@ -295,8 +338,9 @@ class ChartAggregator {
     bool hasAnySale = false;
 
     for (final sale in sales) {
-      final saleDate = parseDate(sale['date']);
-      if (saleDate == null) continue;
+      final rawSaleDate = parseDate(sale['date']);
+      if (rawSaleDate == null) continue;
+      final saleDate = rawSaleDate.isUtc ? rawSaleDate.toLocal() : rawSaleDate;
       if (saleDate.isBefore(startDate) || !saleDate.isBefore(endExclusive)) {
         continue;
       }
@@ -304,6 +348,7 @@ class ChartAggregator {
       final int bucketIndex = _resolveBucketIndex(
         saleDate: saleDate,
         startDate: startDate,
+        startUtc: startUtc,
         granularity: granularity,
         bucketCount: mutableBuckets.length,
       );
@@ -318,16 +363,14 @@ class ChartAggregator {
 
     double maxRevenue = 0.0;
     double maxBarValue = 0.0;
-    final List<ChartBucket> buckets = List<ChartBucket>.generate(
-      mutableBuckets.length,
-      (i) {
-        final b = mutableBuckets[i].freeze();
+    final List<ChartBucket> buckets = List<ChartBucket>.unmodifiable(
+      mutableBuckets.map((mutable) {
+        final b = mutable.freeze();
         if (b.revenue > maxRevenue) maxRevenue = b.revenue;
         if (b.revenue > maxBarValue) maxBarValue = b.revenue;
         if (b.cost > maxBarValue) maxBarValue = b.cost;
         return b;
-      },
-      growable: false,
+      }),
     );
 
     return ChartSeriesResult(
@@ -354,13 +397,17 @@ class ChartAggregator {
       case ChartGranularity.hourly4:
         const int totalSlots = 6;
         const int hoursPerSlot = 4;
+        final DateFormat dayFmt = spansMultipleYears
+            ? _dayShortMonthYearFormat
+            : _dayShortMonthFormat;
         final String dayPrefix = isCustomSingleDay
-            ? '${_dayShortMonthFormat.format(startDate)} • '
+            ? '${dayFmt.format(startDate)} • '
             : '';
         return List<_MutableBucket>.generate(totalSlots, (i) {
           final int startHour = i * hoursPerSlot;
           final int endHour = startHour + hoursPerSlot;
-          final String startLabel = '${startHour.toString().padLeft(2, '0')}:00';
+          final String startLabel =
+              '${startHour.toString().padLeft(2, '0')}:00';
           final String endLabel = '${endHour.toString().padLeft(2, '0')}:00';
           return _MutableBucket(
             start: DateTime(
@@ -382,7 +429,11 @@ class ChartAggregator {
 
       case ChartGranularity.daily:
         return List<_MutableBucket>.generate(totalDays, (i) {
-          final d = DateTime(startDate.year, startDate.month, startDate.day + i);
+          final d = DateTime(
+            startDate.year,
+            startDate.month,
+            startDate.day + i,
+          );
           final next = DateTime(d.year, d.month, d.day + 1);
           return _MutableBucket(
             start: d,
@@ -511,28 +562,24 @@ class ChartAggregator {
     DateTime endInclusive, {
     required bool spansMultipleYears,
   }) {
-    if (start.year == endInclusive.year &&
-        start.month == endInclusive.month &&
-        start.day == endInclusive.day) {
-      return spansMultipleYears
-          ? _dayShortMonthYearFormat.format(start)
-          : _dayShortMonthFormat.format(start);
-    }
-    if (start.year == endInclusive.year && start.month == endInclusive.month) {
-      final String endFmt = spansMultipleYears
-          ? _dayShortMonthYearFormat.format(endInclusive)
-          : _dayShortMonthFormat.format(endInclusive);
-      return '${start.day.toString().padLeft(2, '0')} - $endFmt';
-    }
     final DateFormat fmt = spansMultipleYears
         ? _dayShortMonthYearFormat
         : _dayShortMonthFormat;
+    if (start.year == endInclusive.year &&
+        start.month == endInclusive.month &&
+        start.day == endInclusive.day) {
+      return fmt.format(start);
+    }
+    if (start.year == endInclusive.year && start.month == endInclusive.month) {
+      return '${start.day.toString().padLeft(2, '0')} - ${fmt.format(endInclusive)}';
+    }
     return '${fmt.format(start)} - ${fmt.format(endInclusive)}';
   }
 
   static int _resolveBucketIndex({
     required DateTime saleDate,
     required DateTime startDate,
+    required DateTime startUtc,
     required ChartGranularity granularity,
     required int bucketCount,
   }) {
@@ -540,16 +587,18 @@ class ChartAggregator {
       case ChartGranularity.hourly4:
         return (saleDate.hour ~/ 4).clamp(0, bucketCount - 1);
       case ChartGranularity.daily:
-        return calendarDaysBetween(
-          startDate,
-          DateTime(saleDate.year, saleDate.month, saleDate.day),
-        );
+        return DateTime.utc(
+          saleDate.year,
+          saleDate.month,
+          saleDate.day,
+        ).difference(startUtc).inDays;
       case ChartGranularity.weekly:
-        final int dayIndex = calendarDaysBetween(
-          startDate,
-          DateTime(saleDate.year, saleDate.month, saleDate.day),
-        );
-        return dayIndex ~/ 7;
+        return DateTime.utc(
+              saleDate.year,
+              saleDate.month,
+              saleDate.day,
+            ).difference(startUtc).inDays ~/
+            7;
       case ChartGranularity.monthly:
         return (saleDate.year - startDate.year) * 12 +
             (saleDate.month - startDate.month);
