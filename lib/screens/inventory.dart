@@ -598,6 +598,7 @@ class InventoryPageState extends RefreshableState<InventoryPage>
         ],
       ),
       floatingActionButton: FloatingActionButton(
+        heroTag: null,
         onPressed: () => _showProductDialog(context),
         backgroundColor: isDark ? colorScheme.surfaceBright : Colors.indigo,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(3.h)),

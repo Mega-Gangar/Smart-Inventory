@@ -759,6 +759,7 @@ class _SmartRestockAnalyticsPageState extends State<SmartRestockAnalyticsPage> {
                         bottom: 2.h,
                         right: 4.w,
                         child: FloatingActionButton.extended(
+                          heroTag:null,
                           onPressed: () => _showCrossSellingSummaryModal(
                             context,
                             data.associationRules,
