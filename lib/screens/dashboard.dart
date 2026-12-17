@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -24,29 +25,41 @@ class _DashboardPageState extends RefreshableState<DashboardPage>
   @override
   bool get wantKeepAlive => true;
 
+  static const int _pageSize = 100;
+
   static final NumberFormat _formatter = NumberFormat.currency(
     locale: 'en_IN',
     symbol: '₹',
   );
 
   final TextEditingController _searchController = TextEditingController();
+  Timer? _searchDebounce;
 
-  List<Map<String, dynamic>> _sales = [];
-  List<Map<String, dynamic>> _filteredSales = [];
+  int _dataVersion = 0;
+  List<Map<String, dynamic>> _displayedSales = [];
   double _totalRevenue = 0.0;
+  bool _hasAnySales = false;
 
+  int? _lastSeenId;
+  bool _hasMore = true;
   bool _isLoading = true;
+  bool _isSearching = false;
+  bool _isLoadingMore = false;
   bool _isGraphVisible = false;
+
+  String _activeQuery = '';
+  int _listRequestId = 0;
 
   @override
   void initState() {
     super.initState();
-    _fetchSales();
+    _fetchInitialData();
     _searchController.addListener(_onSearchChanged);
   }
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
     _searchController.removeListener(_onSearchChanged);
     _searchController.dispose();
     super.dispose();
@@ -57,9 +70,21 @@ class _DashboardPageState extends RefreshableState<DashboardPage>
     return double.tryParse(value?.toString() ?? '') ?? 0.0;
   }
 
-  int _toInt(dynamic value) {
+  int? _toIntOrNull(dynamic value) {
+    if (value is int) return value;
     if (value is num) return value.toInt();
-    return int.tryParse(value?.toString() ?? '') ?? 0;
+    return int.tryParse(value?.toString() ?? '');
+  }
+
+  /// Normalizes input like "Sale #105", "#105", or "105" for sale-number search.
+  String _normalizeSaleQuery(String raw) {
+    final trimmed = raw.trim().replaceFirst(
+      RegExp(r'^sale\s*', caseSensitive: false),
+      '',
+    );
+    // Treat bare "#" with no digits as an empty query until a number is typed.
+    if (trimmed == '#') return '';
+    return trimmed;
   }
 
   List<Map<String, dynamic>> _parseSaleItems(dynamic rawItems) {
@@ -78,59 +103,133 @@ class _DashboardPageState extends RefreshableState<DashboardPage>
     return [];
   }
 
-  List<Map<String, dynamic>> _applyFilter(
-    List<Map<String, dynamic>> source,
-    String rawQuery,
-  ) {
-    final query = rawQuery.trim().toLowerCase();
-    if (query.isEmpty) {
-      return List<Map<String, dynamic>>.from(source);
+  Future<Map<String, dynamic>> _fetchRevenueSummary() async {
+    final dbClient = await DBProvider.db.database;
+    final rows = await dbClient.rawQuery(
+      'SELECT COUNT(*) AS sale_count, COALESCE(SUM(total), 0) AS total_rev FROM sales',
+    );
+    if (rows.isEmpty) {
+      return const {'sale_count': 0, 'total_rev': 0.0};
     }
-
-    final matches = source.where((sale) {
-      final id = sale['id']?.toString().toLowerCase() ?? '';
-      return id.contains(query);
-    }).toList();
-
-    matches.sort((a, b) => _toInt(a['id']).compareTo(_toInt(b['id'])));
-    return matches;
+    return rows.first;
   }
 
   void _onSearchChanged() {
-    setState(() {
-      _filteredSales = _applyFilter(_sales, _searchController.text);
+    final String nextQuery = _normalizeSaleQuery(_searchController.text);
+
+    // Update suffix clear icon immediately.
+    setState(() {});
+
+    if (nextQuery == _activeQuery) return;
+
+    _searchDebounce?.cancel();
+    _searchDebounce = Timer(const Duration(milliseconds: 300), () {
+      _activeQuery = nextQuery;
+      _loadSalesPage(reset: true);
     });
   }
 
-  Future<void> _fetchSales() async {
-    try {
-      final data = await DBProvider.db.getSales();
-      final double totalRev = data.fold<double>(
-        0.0,
-        (sum, item) => sum + _toDouble(item['total']),
-      );
+  void _clearSearch() {
+    _searchDebounce?.cancel();
+    _activeQuery = '';
+    if (_searchController.text.isNotEmpty) {
+      _searchController.clear();
+    }
+    _loadSalesPage(reset: true);
+  }
 
-      if (!mounted) return;
+  Future<void> _fetchInitialData() async {
+    final int requestId = ++_listRequestId;
+    try {
+      final results = await Future.wait([
+        _fetchRevenueSummary(),
+        DBProvider.db.getSales(limit: _pageSize, searchQuery: _activeQuery),
+      ]);
+
+      if (!mounted || requestId != _listRequestId) return;
+
+      final summary = results[0] as Map<String, dynamic>;
+      final page = results[1] as List<Map<String, dynamic>>;
+      final int totalCount = _toIntOrNull(summary['sale_count']) ?? 0;
+      final double totalRev = _toDouble(summary['total_rev']);
+
       setState(() {
-        _sales = data;
         _totalRevenue = totalRev;
-        _filteredSales = _applyFilter(data, _searchController.text);
+        _hasAnySales = totalCount > 0;
+        _displayedSales = List<Map<String, dynamic>>.from(page);
+        _dataVersion++;
+        _lastSeenId = page.isNotEmpty ? _toIntOrNull(page.last['id']) : null;
+        _hasMore = page.length == _pageSize;
         _isLoading = false;
+        _isSearching = false;
+        _isLoadingMore = false;
       });
     } catch (e) {
       if (kDebugMode) {
         debugPrint('DashboardPage: Failed to fetch sales: $e');
       }
-      if (!mounted) return;
+      if (!mounted || requestId != _listRequestId) return;
       setState(() {
         _isLoading = false;
+        _isSearching = false;
+        _isLoadingMore = false;
+      });
+    }
+  }
+
+  Future<void> _loadSalesPage({required bool reset}) async {
+    if (!reset && (_isLoadingMore || _isSearching || !_hasMore)) return;
+
+    final int requestId = ++_listRequestId;
+    final int? cursorId = reset ? null : _lastSeenId;
+    final String query = _activeQuery;
+
+    setState(() {
+      if (reset) {
+        _isSearching = true;
+        _lastSeenId = null;
+        _hasMore = true;
+      } else {
+        _isLoadingMore = true;
+      }
+    });
+
+    try {
+      final page = await DBProvider.db.getSales(
+        limit: _pageSize,
+        lastSeenId: cursorId,
+        searchQuery: query,
+      );
+
+      if (!mounted || requestId != _listRequestId) return;
+
+      setState(() {
+        if (reset) {
+          _displayedSales = List<Map<String, dynamic>>.from(page);
+
+          if (page.isNotEmpty) {
+            _lastSeenId = _toIntOrNull(page.last['id']);
+          }
+          _hasMore = page.length == _pageSize;
+          _isSearching = false;
+          _isLoadingMore = false;
+        }
+      });
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('DashboardPage: Failed to load sales page: $e');
+      }
+      if (!mounted || requestId != _listRequestId) return;
+      setState(() {
+        _isSearching = false;
+        _isLoadingMore = false;
       });
     }
   }
 
   @override
   void refreshData() {
-    _fetchSales();
+    _fetchInitialData();
   }
 
   void _showSaleDetails(BuildContext context, Map<String, dynamic> sale) {
@@ -354,21 +453,77 @@ class _DashboardPageState extends RefreshableState<DashboardPage>
     );
   }
 
+  Widget _buildLoadMoreFooter() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final colorScheme = Theme.of(context).colorScheme;
+
+    if (!_hasMore) {
+      return Padding(
+        padding: EdgeInsets.symmetric(vertical: 2.5.h),
+        child: Center(
+          child: Text(
+            'All matching sales loaded (${_displayedSales.length})',
+            style: TextStyle(
+              fontSize: 13.5.sp,
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(4.w, 1.5.h, 4.w, 3.h),
+      child: Center(
+        child: OutlinedButton.icon(
+          onPressed: _isLoadingMore ? null : () => _loadSalesPage(reset: false),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: isDark ? Colors.indigoAccent : Colors.indigo,
+            side: BorderSide(
+              color: isDark
+                  ? Colors.indigoAccent.withValues(alpha: 0.6)
+                  : Colors.indigo.withValues(alpha: 0.5),
+            ),
+            padding: EdgeInsets.symmetric(horizontal: 6.w, vertical: 1.2.h),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+          icon: _isLoadingMore
+              ? SizedBox(
+                  width: 15.sp,
+                  height: 15.sp,
+                  child: const CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Icon(Icons.expand_more_rounded, size: 18.sp),
+          label: Text(
+            _isLoadingMore ? 'Loading...' : 'Load More',
+            style: TextStyle(fontSize: 15.sp, fontWeight: FontWeight.w600),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _saleSummary() {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final colorScheme = Theme.of(context).colorScheme;
 
-    if (_isLoading && _sales.isEmpty) {
+    if (_isLoading && !_hasAnySales) {
       return const Center(child: CircularProgressIndicator());
     }
 
     return RefreshIndicator(
       onRefresh: () async {
-        _searchController.clear();
-        await _fetchSales();
+        _searchDebounce?.cancel();
+        _activeQuery = '';
+        if (_searchController.text.isNotEmpty) {
+          _searchController.clear();
+        }
+        await _fetchInitialData();
       },
       color: colorScheme.primary,
-      child: _sales.isEmpty
+      child: !_hasAnySales
           ? CustomScrollView(
               physics: const AlwaysScrollableScrollPhysics(),
               slivers: [
@@ -435,20 +590,22 @@ class _DashboardPageState extends RefreshableState<DashboardPage>
                                 ),
                               ),
                             ),
-                            if (_isGraphVisible) RevenueGraph(sales: _sales),
+                            if (_isGraphVisible)
+                              RevenueGraph(refreshTrigger: _dataVersion),
                           ],
                         ),
                       ),
 
-                      // Search Bar
+                      // Search Bar (Sale # only)
                       Padding(
                         padding: EdgeInsets.fromLTRB(4.w, 0, 4.w, 2.h),
                         child: TextField(
                           controller: _searchController,
+                          keyboardType: TextInputType.text,
                           style: TextStyle(fontSize: 15.sp),
                           decoration: InputDecoration(
                             prefixIcon: Icon(Icons.search, size: 18.sp),
-                            hintText: 'Search Sale ID...',
+                            hintText: 'Search Sale # (e.g. #105 or 105)...',
                             hintStyle: TextStyle(fontSize: 16.sp),
                             filled: true,
                             fillColor: isDark
@@ -464,7 +621,7 @@ class _DashboardPageState extends RefreshableState<DashboardPage>
                             suffixIcon: _searchController.text.isNotEmpty
                                 ? IconButton(
                                     icon: Icon(Icons.clear, size: 17.sp),
-                                    onPressed: _searchController.clear,
+                                    onPressed: _clearSearch,
                                   )
                                 : null,
                           ),
@@ -474,23 +631,30 @@ class _DashboardPageState extends RefreshableState<DashboardPage>
                   ),
                 ),
 
-                // Sales List or Empty Filter State
-                if (_filteredSales.isEmpty)
+                // Sales List, Loading State, or Empty Filter State
+                if (_isSearching)
+                  const SliverToBoxAdapter(
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(vertical: 32),
+                      child: Center(child: CircularProgressIndicator()),
+                    ),
+                  )
+                else if (_displayedSales.isEmpty)
                   SliverToBoxAdapter(
                     child: _emptyState(
-                      _searchController.text.isNotEmpty
-                          ? 'No matching sales found.'
+                      _activeQuery.isNotEmpty
+                          ? 'No matching Sale # found.'
                           : 'No sales to display.',
                     ),
                   )
-                else
+                else ...[
                   SliverPadding(
                     padding: EdgeInsets.symmetric(horizontal: 4.w),
                     sliver: SliverList.separated(
-                      itemCount: _filteredSales.length,
+                      itemCount: _displayedSales.length,
                       separatorBuilder: (_, _) => const Divider(height: 1),
                       itemBuilder: (itemCtx, i) {
-                        final sale = _filteredSales[i];
+                        final sale = _displayedSales[i];
                         final String saleId = sale['id']?.toString() ?? 'N/A';
                         final String dateText = (sale['date']?.toString() ?? '')
                             .split('.')
@@ -528,6 +692,8 @@ class _DashboardPageState extends RefreshableState<DashboardPage>
                       },
                     ),
                   ),
+                  SliverToBoxAdapter(child: _buildLoadMoreFooter()),
+                ],
               ],
             ),
     );
@@ -680,7 +846,7 @@ class _DashboardPageState extends RefreshableState<DashboardPage>
                         if (ctx.mounted) Navigator.pop(ctx);
                         if (!mounted) return;
 
-                        await _fetchSales();
+                        await _fetchInitialData();
                         if (!context.mounted) return;
 
                         ScaffoldMessenger.of(context).showSnackBar(
@@ -755,7 +921,7 @@ class _DashboardPageState extends RefreshableState<DashboardPage>
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final colorScheme = Theme.of(context).colorScheme;
 
-    if (_isLoading && _sales.isEmpty) {
+    if (_isLoading && !_hasAnySales) {
       return const Center(child: CircularProgressIndicator());
     }
 
@@ -770,10 +936,10 @@ class _DashboardPageState extends RefreshableState<DashboardPage>
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(15),
             ),
-            child: ProfitBarChart(sales: _sales),
+            child: ProfitBarChart(refreshTrigger: _dataVersion),
           ),
           Divider(height: 3.5.h, thickness: 1),
-          ProfitBreakdownWidget(sales: _sales),
+          ProfitBreakdownWidget(refreshTrigger: _dataVersion),
         ],
       ),
     );
@@ -843,10 +1009,7 @@ class _DashboardPageState extends RefreshableState<DashboardPage>
             ],
           ),
         ),
-        body:
-          TabBarView(
-            children: [_saleSummary(), _buildProfitSummaryTab()],
-        ),
+        body: TabBarView(children: [_saleSummary(), _buildProfitSummaryTab()]),
       ),
     );
   }

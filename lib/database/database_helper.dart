@@ -70,11 +70,11 @@ class DBProvider {
   }
 
   Future<int> addProduct(
-      String name,
-      double price,
-      double cost,
-      int stock,
-      ) async {
+    String name,
+    double price,
+    double cost,
+    int stock,
+  ) async {
     final String trimmedName = name.trim();
     if (trimmedName.isEmpty) {
       throw ArgumentError('Product name cannot be empty.');
@@ -160,37 +160,85 @@ class DBProvider {
     AnalyticsSyncService.instance.markDirty();
   }
 
-  Future<List<Map<String, dynamic>>> getSales({String? year}) async {
+  Future<List<Map<String, dynamic>>> getSales({
+    String? year,
+    int? limit = 100,
+    int? lastSeenId,
+    String? searchQuery,
+  }) async {
     final dbClient = await database;
+    final whereClauses = <String>[];
+    final whereArgs = <Object>[];
+
     if (year != null && year.isNotEmpty) {
       final int? parsedYear = int.tryParse(year);
       if (parsedYear != null) {
-        final String startDate = '$parsedYear-01-01';
-        final String endDate = '${parsedYear + 1}-01-01';
-        return dbClient.query(
-          'sales',
-          where: 'date >= ? AND date < ?',
-          whereArgs: [startDate, endDate],
-          orderBy: 'id DESC',
-        );
+        whereClauses.add('date >= ? AND date < ?');
+        whereArgs.add('$parsedYear-01-01');
+        whereArgs.add('${parsedYear + 1}-01-01');
+      } else {
+        whereClauses.add("strftime('%Y', date) = ?");
+        whereArgs.add(year);
       }
-      return dbClient.query(
-        'sales',
-        where: "strftime('%Y', date) = ?",
-        whereArgs: [year],
-        orderBy: 'id DESC',
-      );
     }
-    return dbClient.query('sales', orderBy: 'id DESC');
+
+    String rawQuery = (searchQuery ?? '').trim();
+    // Allow optional "Sale " prefix (e.g. "Sale #105")
+    rawQuery = rawQuery.replaceFirst(
+      RegExp(r'^sale\s*', caseSensitive: false),
+      '',
+    );
+
+    final bool isExactHashSearch = rawQuery.startsWith('#');
+    final String digitsOnly = isExactHashSearch
+        ? rawQuery.substring(1).trim()
+        : rawQuery;
+
+    bool isAscendingSearch = false;
+
+    if (digitsOnly.isNotEmpty) {
+      final int? exactId = int.tryParse(digitsOnly);
+      if (exactId == null) {
+        // Non-numeric query cannot match an integer sale number
+        return const [];
+      }
+
+      if (isExactHashSearch) {
+        // Exact primary-key lookup for "#105"
+        whereClauses.add('id = ?');
+        whereArgs.add(exactId);
+      } else {
+        // Partial sale-number match sorted ASC so "#105" appears first
+        whereClauses.add('CAST(id AS TEXT) LIKE ?');
+        whereArgs.add('%$digitsOnly%');
+        isAscendingSearch = true;
+      }
+    }
+
+    if (lastSeenId != null) {
+      if (isExactHashSearch) {
+        return const [];
+      }
+      whereClauses.add(isAscendingSearch ? 'id > ?' : 'id < ?');
+      whereArgs.add(lastSeenId);
+    }
+
+    return dbClient.query(
+      'sales',
+      where: whereClauses.isEmpty ? null : whereClauses.join(' AND '),
+      whereArgs: whereArgs.isEmpty ? null : whereArgs,
+      orderBy: isAscendingSearch ? 'id ASC' : 'id DESC',
+      limit: limit,
+    );
   }
 
   Future<int> updateProduct(
-      int id,
-      String name,
-      double price,
-      double cost,
-      int stock,
-      ) async {
+    int id,
+    String name,
+    double price,
+    double cost,
+    int stock,
+  ) async {
     final String trimmedName = name.trim();
     if (trimmedName.isEmpty) {
       throw ArgumentError('Product name cannot be empty.');

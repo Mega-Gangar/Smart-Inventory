@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:fl_chart/fl_chart.dart';
@@ -8,30 +7,17 @@ import 'package:material_ui/material_ui.dart';
 import 'package:sizer/sizer.dart';
 import 'package:smart_inventory/main.dart';
 import 'package:smart_inventory/services/chart_aggregator.dart';
+import 'package:smart_inventory/services/chart_db_service.dart';
 import 'package:smart_inventory/services/filters.dart';
 import 'package:smart_inventory/widgets/chart_filter_bar.dart';
 
-const int _kIsolateThreshold = 500;
 final DateTime _kMinPickerDate = DateTime(2020);
 
-List<Map<String, dynamic>> _projectSalesForIsolate(
-  List<Map<String, dynamic>> sales,
-) {
-  return List<Map<String, dynamic>>.generate(sales.length, (i) {
-    final sale = sales[i];
-    return <String, dynamic>{
-      'date': sale['date'],
-      'total': sale['total'],
-      'items': sale['items'],
-    };
-  }, growable: false);
-}
-
 DateTimeRange _clampDateRange(
-  DateTimeRange range,
-  DateTime firstDate,
-  DateTime lastDate,
-) {
+    DateTimeRange range,
+    DateTime firstDate,
+    DateTime lastDate,
+    ) {
   DateTime clampDate(DateTime date) {
     final normalized = DateUtils.dateOnly(date.isUtc ? date.toLocal() : date);
     if (normalized.isBefore(firstDate)) return firstDate;
@@ -47,9 +33,9 @@ DateTimeRange _clampDateRange(
 }
 
 class ProfitBarChart extends StatefulWidget {
-  final List<Map<String, dynamic>> sales;
+  final int refreshTrigger;
 
-  const ProfitBarChart({super.key, required this.sales});
+  const ProfitBarChart({super.key, this.refreshTrigger = 0});
 
   @override
   State<ProfitBarChart> createState() => _ProfitBarChartState();
@@ -59,88 +45,56 @@ class _ProfitBarChartState extends State<ProfitBarChart> {
   GraphFilter _selectedFilter = GraphFilter.last7Days;
   DateTimeRange? _customRange;
 
-  ChartSeriesResult? _series;
-  bool _isComputing = false;
+  DbChartSeries? _series;
+  bool _isLoading = false;
   int _requestId = 0;
 
   @override
   void initState() {
     super.initState();
-    _scheduleRecompute(notifyOnStart: false);
+    _loadChartData(notifyOnStart: false);
   }
 
   @override
   void didUpdateWidget(covariant ProfitBarChart oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.sales != oldWidget.sales) {
-      _scheduleRecompute(notifyOnStart: false);
+    if (widget.refreshTrigger != oldWidget.refreshTrigger) {
+      _loadChartData(notifyOnStart: false);
     }
   }
 
-  void _scheduleRecompute({required bool notifyOnStart}) {
+  void _loadChartData({required bool notifyOnStart}) {
     final int requestId = ++_requestId;
-
-    if (widget.sales.length < _kIsolateThreshold) {
-      final result = ChartAggregator.aggregate(
-        sales: widget.sales,
-        filter: _selectedFilter,
-        customRange: _customRange,
-        kind: ChartKind.bar,
-        includeCost: true,
-      );
-      if (notifyOnStart) {
-        setState(() {
-          _series = result;
-          _isComputing = false;
-        });
-      } else {
-        _series = result;
-        _isComputing = false;
-      }
-      return;
-    }
-
-    if (notifyOnStart) {
-      setState(() => _isComputing = true);
-    } else {
-      _isComputing = true;
-    }
-
-    final projectedSales = _projectSalesForIsolate(widget.sales);
     final filter = _selectedFilter;
     final customRange = _customRange;
 
+    if (notifyOnStart) {
+      setState(() => _isLoading = true);
+    } else {
+      _isLoading = true;
+    }
+
     unawaited(
-      ChartAggregator.aggregateAsync(
-            sales: projectedSales,
-            filter: filter,
-            customRange: customRange,
-            kind: ChartKind.bar,
-            includeCost: true,
-            isolateThreshold: _kIsolateThreshold,
-          )
+      ChartDbService.getChartSeries(
+        filter: filter,
+        customRange: customRange,
+        includeCost: true,
+      )
           .then((result) {
-            if (!mounted || requestId != _requestId) return;
-            setState(() {
-              _series = result;
-              _isComputing = false;
-            });
-          })
+        if (!mounted || requestId != _requestId) return;
+        setState(() {
+          _series = result;
+          _isLoading = false;
+        });
+      })
           .catchError((Object error, StackTrace stackTrace) {
-            debugPrint('ProfitBarChart isolate fallback: $error');
-            if (!mounted || requestId != _requestId) return;
-            final fallback = ChartAggregator.aggregate(
-              sales: widget.sales,
-              filter: filter,
-              customRange: customRange,
-              kind: ChartKind.bar,
-              includeCost: true,
-            );
-            setState(() {
-              _series = fallback;
-              _isComputing = false;
-            });
-          }),
+        debugPrint('ProfitBarChart SQL load error: $error');
+        if (!mounted || requestId != _requestId) return;
+        setState(() {
+          _series ??= DbChartSeries.empty;
+          _isLoading = false;
+        });
+      }),
     );
   }
 
@@ -203,22 +157,22 @@ class _ProfitBarChartState extends State<ProfitBarChart> {
           selectedFilter: _selectedFilter,
           customRange: _customRange,
           granularityLabel:
-              _selectedFilter == GraphFilter.custom && series != null
+          _selectedFilter == GraphFilter.custom && series != null
               ? series.granularityLabel
               : null,
           padding: EdgeInsets.symmetric(horizontal: 4.w, vertical: 0.5.h),
           onFilterSelected: (filter) {
             if (_selectedFilter == filter) return;
             _selectedFilter = filter;
-            _scheduleRecompute(notifyOnStart: true);
+            _loadChartData(notifyOnStart: true);
           },
           onCustomRangePicked: (pickedRange) {
             _customRange = pickedRange;
             _selectedFilter = GraphFilter.custom;
-            _scheduleRecompute(notifyOnStart: true);
+            _loadChartData(notifyOnStart: true);
           },
         ),
-        if (_isComputing && series != null)
+        if (_isLoading && series != null)
           Padding(
             padding: EdgeInsets.symmetric(horizontal: 4.w),
             child: const LinearProgressIndicator(minHeight: 2),
@@ -231,164 +185,163 @@ class _ProfitBarChartState extends State<ProfitBarChart> {
                 ? const Center(child: CircularProgressIndicator.adaptive())
                 : !series.hasAnySale
                 ? const Center(
-                    child: Text(
-                      'No sales data for this period',
-                      style: TextStyle(color: Colors.grey),
-                    ),
-                  )
+              child: Text(
+                'No sales data for this period',
+                style: TextStyle(color: Colors.grey),
+              ),
+            )
                 : LayoutBuilder(
-                    builder: (context, constraints) {
-                      final int bucketCount = series.buckets.length;
-                      final double availablePerGroup = math.max(
-                        12.0,
-                        (constraints.maxWidth - 20) / math.max(1, bucketCount),
-                      );
-                      final double barWidth = ((availablePerGroup * 0.50) / 2)
-                          .clamp(4.0, 13.0);
-                      final double barsSpace = barWidth >= 8.0 ? 3.0 : 2.0;
-                      final int maxLabels = (constraints.maxWidth / 54)
-                          .floor()
-                          .clamp(3, 6);
-                      final Set<int> visibleLabels =
-                          ChartAggregator.visibleLabelIndices(
-                            bucketCount,
-                            maxLabels: maxLabels,
-                          );
+              builder: (context, constraints) {
+                final int bucketCount = series.buckets.length;
+                final double availablePerGroup = math.max(
+                  12.0,
+                  (constraints.maxWidth - 20) / math.max(1, bucketCount),
+                );
+                final double barWidth = ((availablePerGroup * 0.50) / 2)
+                    .clamp(4.0, 13.0);
+                final double barsSpace = barWidth >= 8.0 ? 3.0 : 2.0;
+                final int maxLabels = (constraints.maxWidth / 54)
+                    .floor()
+                    .clamp(3, 6);
+                final Set<int> visibleLabels =
+                ChartAggregator.visibleLabelIndices(
+                  bucketCount,
+                  maxLabels: maxLabels,
+                );
 
-                      final Color bgRodColor = isDark
-                          ? Colors.white.withValues(alpha: 0.05)
-                          : Colors.grey.shade100;
+                final Color bgRodColor = isDark
+                    ? Colors.white.withValues(alpha: 0.05)
+                    : Colors.grey.shade100;
 
-                      return BarChart(
-                        BarChartData(
-                          alignment: BarChartAlignment.spaceAround,
-                          minY: 0,
-                          maxY: maxYValue,
-                          barTouchData: BarTouchData(
-                            touchTooltipData: BarTouchTooltipData(
-                              fitInsideHorizontally: true,
-                              fitInsideVertically: true,
-                              getTooltipColor: (group) => isDark
-                                  ? const Color(0xFF333333)
-                                  : Colors.grey.shade900,
-                              getTooltipItem: (group, groupIndex, rod, rodIndex) {
-                                final String periodLabel =
-                                    (groupIndex >= 0 &&
-                                        groupIndex < bucketCount)
-                                    ? series.buckets[groupIndex].tooltipLabel
-                                    : '';
-                                final String metric = rodIndex == 0
-                                    ? 'Revenue'
-                                    : 'Cost';
-                                return BarTooltipItem(
-                                  '$periodLabel\n$metric: ${formatter.format(rod.toY)}',
-                                  TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12.5.sp,
-                                  ),
-                                );
-                              },
+                return BarChart(
+                  BarChartData(
+                    alignment: BarChartAlignment.spaceAround,
+                    minY: 0,
+                    maxY: maxYValue,
+                    barTouchData: BarTouchData(
+                      touchTooltipData: BarTouchTooltipData(
+                        fitInsideHorizontally: true,
+                        fitInsideVertically: true,
+                        getTooltipColor: (group) => isDark
+                            ? const Color(0xFF333333)
+                            : Colors.grey.shade900,
+                        getTooltipItem: (group, groupIndex, rod, rodIndex) {
+                          final String periodLabel =
+                          (groupIndex >= 0 &&
+                              groupIndex < bucketCount)
+                              ? series.buckets[groupIndex].tooltipLabel
+                              : '';
+                          final String metric = rodIndex == 0
+                              ? 'Revenue'
+                              : 'Cost';
+                          return BarTooltipItem(
+                            '$periodLabel\n$metric: ${formatter.format(rod.toY)}',
+                            TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12.5.sp,
                             ),
-                          ),
-                          titlesData: FlTitlesData(
-                            show: true,
-                            bottomTitles: AxisTitles(
-                              sideTitles: SideTitles(
-                                showTitles: true,
-                                interval: 1,
-                                reservedSize: 28,
-                                getTitlesWidget: (value, meta) {
-                                  final int index = value.round();
-                                  if ((value - index).abs() > 0.01 ||
-                                      !visibleLabels.contains(index) ||
-                                      index < 0 ||
-                                      index >= bucketCount) {
-                                    return const SizedBox.shrink();
-                                  }
+                          );
+                        },
+                      ),
+                    ),
+                    titlesData: FlTitlesData(
+                      show: true,
+                      bottomTitles: AxisTitles(
+                        sideTitles: SideTitles(
+                          showTitles: true,
+                          interval: 1,
+                          reservedSize: 28,
+                          getTitlesWidget: (value, meta) {
+                            final int index = value.round();
+                            if ((value - index).abs() > 0.01 ||
+                                !visibleLabels.contains(index) ||
+                                index < 0 ||
+                                index >= bucketCount) {
+                              return const SizedBox.shrink();
+                            }
 
-                                  return Padding(
-                                    padding: const EdgeInsets.only(top: 8.0),
-                                    child: Text(
-                                      series.buckets[index].axisLabel,
-                                      maxLines: 1,
-                                      softWrap: false,
-                                      style: TextStyle(
-                                        fontSize: 12.sp,
-                                        fontWeight: FontWeight.bold,
-                                        color: isDark
-                                            ? Colors.white70
-                                            : Colors.black87,
-                                      ),
-                                    ),
-                                  );
-                                },
+                            return Padding(
+                              padding: const EdgeInsets.only(top: 8.0),
+                              child: Text(
+                                series.buckets[index].axisLabel,
+                                maxLines: 1,
+                                softWrap: false,
+                                style: TextStyle(
+                                  fontSize: 12.sp,
+                                  fontWeight: FontWeight.bold,
+                                  color: isDark
+                                      ? Colors.white70
+                                      : Colors.black87,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                      leftTitles: const AxisTitles(
+                        sideTitles: SideTitles(showTitles: false),
+                      ),
+                      topTitles: const AxisTitles(
+                        sideTitles: SideTitles(showTitles: false),
+                      ),
+                      rightTitles: const AxisTitles(
+                        sideTitles: SideTitles(showTitles: false),
+                      ),
+                    ),
+                    gridData: const FlGridData(show: false),
+                    borderData: FlBorderData(show: false),
+                    barGroups: List<BarChartGroupData>.generate(
+                      bucketCount,
+                          (index) {
+                        final bucket = series.buckets[index];
+                        final double rev =
+                        bucket.revenue.isFinite && bucket.revenue > 0
+                            ? bucket.revenue
+                            : 0.0;
+                        final double cost =
+                        bucket.cost.isFinite && bucket.cost > 0
+                            ? bucket.cost
+                            : 0.0;
+                        return BarChartGroupData(
+                          x: index,
+                          barsSpace: barsSpace,
+                          barRods: [
+                            BarChartRodData(
+                              toY: rev,
+                              color: revenueColor,
+                              width: barWidth,
+                              borderRadius: const BorderRadius.vertical(
+                                top: Radius.circular(3),
+                              ),
+                              backDrawRodData: BackgroundBarChartRodData(
+                                show: true,
+                                toY: maxYValue,
+                                color: bgRodColor,
                               ),
                             ),
-                            leftTitles: const AxisTitles(
-                              sideTitles: SideTitles(showTitles: false),
+                            BarChartRodData(
+                              toY: cost,
+                              color: costColor,
+                              width: barWidth,
+                              borderRadius: const BorderRadius.vertical(
+                                top: Radius.circular(3),
+                              ),
+                              backDrawRodData: BackgroundBarChartRodData(
+                                show: true,
+                                toY: maxYValue,
+                                color: bgRodColor,
+                              ),
                             ),
-                            topTitles: const AxisTitles(
-                              sideTitles: SideTitles(showTitles: false),
-                            ),
-                            rightTitles: const AxisTitles(
-                              sideTitles: SideTitles(showTitles: false),
-                            ),
-                          ),
-                          // Keep all grid and border lines disabled (no horizontal lines).
-                          gridData: const FlGridData(show: false),
-                          borderData: FlBorderData(show: false),
-                          barGroups: List<BarChartGroupData>.generate(
-                            bucketCount,
-                            (index) {
-                              final bucket = series.buckets[index];
-                              final double rev =
-                                  bucket.revenue.isFinite && bucket.revenue > 0
-                                  ? bucket.revenue
-                                  : 0.0;
-                              final double cost =
-                                  bucket.cost.isFinite && bucket.cost > 0
-                                  ? bucket.cost
-                                  : 0.0;
-                              return BarChartGroupData(
-                                x: index,
-                                barsSpace: barsSpace,
-                                barRods: [
-                                  BarChartRodData(
-                                    toY: rev,
-                                    color: revenueColor,
-                                    width: barWidth,
-                                    borderRadius: const BorderRadius.vertical(
-                                      top: Radius.circular(3),
-                                    ),
-                                    backDrawRodData: BackgroundBarChartRodData(
-                                      show: true,
-                                      toY: maxYValue,
-                                      color: bgRodColor,
-                                    ),
-                                  ),
-                                  BarChartRodData(
-                                    toY: cost,
-                                    color: costColor,
-                                    width: barWidth,
-                                    borderRadius: const BorderRadius.vertical(
-                                      top: Radius.circular(3),
-                                    ),
-                                    backDrawRodData: BackgroundBarChartRodData(
-                                      show: true,
-                                      toY: maxYValue,
-                                      color: bgRodColor,
-                                    ),
-                                  ),
-                                ],
-                              );
-                            },
-                            growable: false,
-                          ),
-                        ),
-                      );
-                    },
+                          ],
+                        );
+                      },
+                      growable: false,
+                    ),
                   ),
+                );
+              },
+            ),
           ),
         ),
       ],
@@ -432,128 +385,11 @@ class _LegendItem extends StatelessWidget {
 }
 
 // --- Profit Breakdown Section ---
-class _BreakdownMetrics {
-  final double periodRevenue;
-  final double periodCost;
-  final double periodNet;
-  final double todayNet;
-  final DateTime computedAt;
-
-  const _BreakdownMetrics({
-    required this.periodRevenue,
-    required this.periodCost,
-    required this.periodNet,
-    required this.todayNet,
-    required this.computedAt,
-  });
-}
-
-_BreakdownMetrics _computeBreakdownMetrics({
-  required List<Map<String, dynamic>> sales,
-  required BreakdownFilter filter,
-  required DateTime? customStart,
-  required DateTime? customEnd,
-  required DateTime now,
-}) {
-  final todayStart = DateTime(now.year, now.month, now.day);
-  final todayEndExclusive = DateTime(now.year, now.month, now.day + 1);
-
-  final DateTime startDate;
-  final DateTime endExclusive;
-
-  switch (filter) {
-    case BreakdownFilter.thisMonth:
-      startDate = DateTime(now.year, now.month, 1);
-      endExclusive = DateTime(now.year, now.month + 1, 1);
-    case BreakdownFilter.lastMonth:
-      startDate = DateTime(now.year, now.month - 1, 1);
-      endExclusive = DateTime(now.year, now.month, 1);
-    case BreakdownFilter.thisYear:
-      startDate = DateTime(now.year, 1, 1);
-      endExclusive = DateTime(now.year + 1, 1, 1);
-    case BreakdownFilter.custom:
-      if (customStart != null && customEnd != null) {
-        final rawStart = customStart.isUtc
-            ? customStart.toLocal()
-            : customStart;
-        final rawEnd = customEnd.isUtc ? customEnd.toLocal() : customEnd;
-        final s = DateTime(rawStart.year, rawStart.month, rawStart.day);
-        final e = DateTime(rawEnd.year, rawEnd.month, rawEnd.day);
-        if (e.isBefore(s)) {
-          startDate = e;
-          endExclusive = DateTime(s.year, s.month, s.day + 1);
-        } else {
-          startDate = s;
-          endExclusive = DateTime(e.year, e.month, e.day + 1);
-        }
-      } else {
-        startDate = DateTime(now.year, now.month, 1);
-        endExclusive = todayEndExclusive;
-      }
-  }
-
-  double revenue = 0.0;
-  double cost = 0.0;
-  double todayRev = 0.0;
-  double todayCost = 0.0;
-
-  for (final sale in sales) {
-    final rawDate = ChartAggregator.parseDate(sale['date']);
-    if (rawDate == null) continue;
-    final saleDate = rawDate.isUtc ? rawDate.toLocal() : rawDate;
-
-    final bool inPeriod =
-        !saleDate.isBefore(startDate) && saleDate.isBefore(endExclusive);
-    final bool isToday =
-        !saleDate.isBefore(todayStart) && saleDate.isBefore(todayEndExclusive);
-
-    if (!inPeriod && !isToday) continue;
-
-    final double saleRev = ChartAggregator.parseDouble(sale['total']);
-    final double saleCost = ChartAggregator.parseSaleCost(sale['items']);
-
-    if (inPeriod) {
-      revenue += saleRev;
-      cost += saleCost;
-    }
-    if (isToday) {
-      todayRev += saleRev;
-      todayCost += saleCost;
-    }
-  }
-
-  return _BreakdownMetrics(
-    periodRevenue: revenue,
-    periodCost: cost,
-    periodNet: revenue - cost,
-    todayNet: todayRev - todayCost,
-    computedAt: now,
-  );
-}
-
-/// Top-level helper so `Isolate.run` never captures a widget `State` instance.
-Future<_BreakdownMetrics> _computeBreakdownMetricsAsync({
-  required List<Map<String, dynamic>> sales,
-  required BreakdownFilter filter,
-  required DateTime? customStart,
-  required DateTime? customEnd,
-  required DateTime now,
-}) {
-  return Isolate.run(
-    () => _computeBreakdownMetrics(
-      sales: sales,
-      filter: filter,
-      customStart: customStart,
-      customEnd: customEnd,
-      now: now,
-    ),
-  );
-}
 
 class ProfitBreakdownWidget extends StatefulWidget {
-  final List<Map<String, dynamic>> sales;
+  final int refreshTrigger;
 
-  const ProfitBreakdownWidget({super.key, required this.sales});
+  const ProfitBreakdownWidget({super.key, this.refreshTrigger = 0});
 
   @override
   State<ProfitBreakdownWidget> createState() => _ProfitBreakdownWidgetState();
@@ -565,89 +401,61 @@ class _ProfitBreakdownWidgetState extends State<ProfitBreakdownWidget> {
   BreakdownFilter _selectedFilter = BreakdownFilter.thisMonth;
   DateTimeRange? _customRange;
 
-  _BreakdownMetrics? _metrics;
-  bool _isComputing = false;
+  DbBreakdownMetrics? _metrics;
+  bool _isLoading = false;
   int _requestId = 0;
 
   @override
   void initState() {
     super.initState();
-    _scheduleRecompute(notifyOnStart: false);
+    _loadMetrics(notifyOnStart: false);
   }
 
   @override
   void didUpdateWidget(covariant ProfitBreakdownWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.sales != oldWidget.sales) {
-      _scheduleRecompute(notifyOnStart: false);
+    if (widget.refreshTrigger != oldWidget.refreshTrigger) {
+      _loadMetrics(notifyOnStart: false);
     }
   }
 
-  void _scheduleRecompute({required bool notifyOnStart}) {
+  void _loadMetrics({required bool notifyOnStart}) {
     final int requestId = ++_requestId;
-    final now = DateTime.now();
     final filter = _selectedFilter;
-    final customStart = _customRange?.start;
-    final customEnd = _customRange?.end;
-
-    if (widget.sales.length < _kIsolateThreshold) {
-      final computed = _computeBreakdownMetrics(
-        sales: widget.sales,
-        filter: filter,
-        customStart: customStart,
-        customEnd: customEnd,
-        now: now,
-      );
-      if (notifyOnStart) {
-        setState(() {
-          _metrics = computed;
-          _isComputing = false;
-        });
-      } else {
-        _metrics = computed;
-        _isComputing = false;
-      }
-      return;
-    }
+    final customRange = _customRange;
 
     if (notifyOnStart) {
-      setState(() => _isComputing = true);
+      setState(() => _isLoading = true);
     } else {
-      _isComputing = true;
+      _isLoading = true;
     }
 
-    final projectedSales = _projectSalesForIsolate(widget.sales);
-
     unawaited(
-      _computeBreakdownMetricsAsync(
-            sales: projectedSales,
-            filter: filter,
-            customStart: customStart,
-            customEnd: customEnd,
-            now: now,
-          )
+      ChartDbService.getBreakdownMetrics(
+        filter: filter,
+        customRange: customRange,
+      )
           .then((computed) {
-            if (!mounted || requestId != _requestId) return;
-            setState(() {
-              _metrics = computed;
-              _isComputing = false;
-            });
-          })
+        if (!mounted || requestId != _requestId) return;
+        setState(() {
+          _metrics = computed;
+          _isLoading = false;
+        });
+      })
           .catchError((Object error, StackTrace stackTrace) {
-            debugPrint('ProfitBreakdownWidget isolate fallback: $error');
-            if (!mounted || requestId != _requestId) return;
-            final fallback = _computeBreakdownMetrics(
-              sales: widget.sales,
-              filter: filter,
-              customStart: customStart,
-              customEnd: customEnd,
-              now: now,
-            );
-            setState(() {
-              _metrics = fallback;
-              _isComputing = false;
-            });
-          }),
+        debugPrint('ProfitBreakdownWidget SQL load error: $error');
+        if (!mounted || requestId != _requestId) return;
+        setState(() {
+          _metrics ??= DbBreakdownMetrics(
+            periodRevenue: 0.0,
+            periodCost: 0.0,
+            periodNet: 0.0,
+            todayNet: 0.0,
+            computedAt: DateTime.now(),
+          );
+          _isLoading = false;
+        });
+      }),
     );
   }
 
@@ -674,21 +482,21 @@ class _ProfitBreakdownWidgetState extends State<ProfitBreakdownWidget> {
     if (pickedRange == null || !mounted) return;
     _customRange = pickedRange;
     _selectedFilter = BreakdownFilter.custom;
-    _scheduleRecompute(notifyOnStart: true);
+    _loadMetrics(notifyOnStart: true);
   }
 
   void _handleChipSelected(
-    BuildContext context,
-    BreakdownFilter filterValue,
-    bool selected,
-  ) {
+      BuildContext context,
+      BreakdownFilter filterValue,
+      bool selected,
+      ) {
     if (filterValue == BreakdownFilter.custom) {
       unawaited(_selectCustomDateRange(context));
       return;
     }
     if (!selected || _selectedFilter == filterValue) return;
     _selectedFilter = filterValue;
-    _scheduleRecompute(notifyOnStart: true);
+    _loadMetrics(notifyOnStart: true);
   }
 
   String _getFilterLabel(DateTime referenceNow) {
@@ -827,7 +635,7 @@ class _ProfitBreakdownWidgetState extends State<ProfitBreakdownWidget> {
             ),
           ],
           const SizedBox(height: 12),
-          if (_isComputing && metrics != null) ...[
+          if (_isLoading && metrics != null) ...[
             const LinearProgressIndicator(minHeight: 2),
             const SizedBox(height: 8),
           ],

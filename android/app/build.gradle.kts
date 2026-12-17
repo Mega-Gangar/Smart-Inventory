@@ -32,7 +32,7 @@ android {
 
     defaultConfig {
         applicationId = "com.ram.smart_inventory"
-        minSdk = flutter.minSdkVersion
+        minSdk = 28
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
